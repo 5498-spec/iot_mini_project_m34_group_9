@@ -1,19 +1,24 @@
 
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <TM1637Display.h>
 
 const int TRIG_PIN = 25;
 const int ECHO_PIN = 26;
 const int GREEN_LED = 32;
-const int YELLOW_LED = 18;
-const int RED_LED = 19;
+const int YELLOW_LED = 16;
+const int RED_LED = 17;
 const int BUZZER_PIN = 27;
+
+const int CLK = 19;
+const int DIO = 18;
 
 const int BUZZER_FREQ = 2000;
 const int BUZZER_VOL = 30;
 const int BUZZER_CH = 0;
 
 LiquidCrystal_I2C lcd(0x27, 16, 2);
+TM1637Display display(CLK, DIO);
 
 unsigned long buzzerTimer = 0;
 bool buzzerState = false;
@@ -71,9 +76,11 @@ void setup() {
   lcd.init();
   lcd.backlight();
 
+  display.setBrightness(7);
+  display.clear();
+
   setLeds(LOW, LOW, LOW);
 }
-
 
 void loop() {
   float distance = readDistance();
@@ -82,16 +89,20 @@ void loop() {
   lcd.print("Distance:       ");
   lcd.setCursor(0, 1);
 
-  if (distance < 0) {
+  if (distance < 0 || distance > 400) {
     setLeds(LOW, LOW, LOW);
     buzzer(false);
     buzzerState = false;
     buzzerTimer = millis();
 
     lcd.print("Out of range    ");
+    display.clear();
+
     Serial.println("Out of range");
   }
   else {
+    display.showNumberDec((int)round(distance), false, 4, 0);
+
     if (distance <= 20) {
       setLeds(LOW, LOW, HIGH);
       buzzer(true);
@@ -123,4 +134,3 @@ void loop() {
 
   delay(50);
 }
-

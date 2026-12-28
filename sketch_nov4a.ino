@@ -1,23 +1,26 @@
+
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
-// Pins
-const int TRIG_PIN   = 25;
-const int ECHO_PIN   = 26;   // use a voltage divider (ECHO is 5V)
-const int GREEN_LED  = 32;
-const int YELLOW_LED = 35;
-const int RED_LED    = 34;
+const int TRIG_PIN = 25;
+const int ECHO_PIN = 26;
+const int GREEN_LED = 32;
+const int YELLOW_LED = 18;
+const int RED_LED = 19;
 const int BUZZER_PIN = 27;
 
-// Buzzer
-const int BUZZER_FREQ = 2000;  // tone in Hz
-const int BUZZER_VOL  = 30;    // 0 = silent, 128 = loudest
-const int BUZZER_CH   = 0;     // only used by ESP32 core 2.x
+const int BUZZER_FREQ = 2000;
+const int BUZZER_VOL = 30;
+const int BUZZER_CH = 0;
 
-LiquidCrystal_I2C lcd(0x27, 16, 2);  // if the text doesn't show, try 0x3F
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+unsigned long buzzerTimer = 0;
+bool buzzerState = false;
 
 void buzzer(bool on) {
   int duty = on ? BUZZER_VOL : 0;
+
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
   ledcWrite(BUZZER_PIN, duty);
 #else
@@ -25,13 +28,12 @@ void buzzer(bool on) {
 #endif
 }
 
-void setLeds(bool g, bool y, bool r) {
+void setLeds(int g, int y, int r) {
   digitalWrite(GREEN_LED, g);
   digitalWrite(YELLOW_LED, y);
   digitalWrite(RED_LED, r);
 }
 
-// Returns distance in cm, or -1 if there is no echo
 float readDistance() {
   digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
@@ -40,7 +42,9 @@ float readDistance() {
   digitalWrite(TRIG_PIN, LOW);
 
   long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+
   if (duration == 0) return -1;
+
   return duration * 0.0343 / 2;
 }
 
@@ -49,6 +53,7 @@ void setup() {
 
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
+
   pinMode(GREEN_LED, OUTPUT);
   pinMode(YELLOW_LED, OUTPUT);
   pinMode(RED_LED, OUTPUT);
@@ -59,12 +64,16 @@ void setup() {
   ledcSetup(BUZZER_CH, BUZZER_FREQ, 8);
   ledcAttachPin(BUZZER_PIN, BUZZER_CH);
 #endif
+
   buzzer(false);
 
-  Wire.begin(21, 22);  // SDA, SCL
+  Wire.begin(21, 22);
   lcd.init();
   lcd.backlight();
+
+  setLeds(LOW, LOW, LOW);
 }
+
 
 void loop() {
   float distance = readDistance();
@@ -74,26 +83,44 @@ void loop() {
   lcd.setCursor(0, 1);
 
   if (distance < 0) {
-    setLeds(false, false, false);
+    setLeds(LOW, LOW, LOW);
     buzzer(false);
+    buzzerState = false;
+    buzzerTimer = millis();
+
     lcd.print("Out of range    ");
     Serial.println("Out of range");
-  } else {
-    if (distance <= 20) {          // 0-20 cm: red + buzzer
-      setLeds(false, false, true);
+  }
+  else {
+    if (distance <= 20) {
+      setLeds(LOW, LOW, HIGH);
       buzzer(true);
-    } else if (distance <= 40) {   // 20-40 cm: yellow only
-      setLeds(false, true, false);
+      buzzerState = true;
+      buzzerTimer = millis();
+    }
+    else if (distance <= 40) {
+      setLeds(LOW, HIGH, LOW);
+
+      if (millis() - buzzerTimer >= 100) {
+        buzzerTimer = millis();
+        buzzerState = !buzzerState;
+      }
+
+      buzzer(buzzerState);
+    }
+    else {
+      setLeds(HIGH, LOW, LOW);
       buzzer(false);
-    } else {                       // over 40 cm: green
-      setLeds(true, false, false);
-      buzzer(false);
+      buzzerState = false;
+      buzzerTimer = millis();
     }
 
     lcd.print(distance, 1);
     lcd.print(" cm          ");
+
     Serial.println(distance);
   }
 
-  delay(200);
+  delay(50);
 }
+

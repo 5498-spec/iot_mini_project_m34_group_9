@@ -1,7 +1,16 @@
+#define BLYNK_TEMPLATE_ID "TMPL6GVqSlHeU"
+#define BLYNK_TEMPLATE_NAME "iot"
+#define BLYNK_AUTH_TOKEN "gpzJSQbn9prKci1JBL8-ANZC5rIWq6Ex"
 
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <TM1637Display.h>
+#include <math.h>
+
+char ssid[] = "Ping Ping 2.4G";
+char pass[] = "andthegang";
 
 const int TRIG_PIN = 25;
 const int ECHO_PIN = 26;
@@ -20,8 +29,13 @@ const int BUZZER_CH = 0;
 LiquidCrystal_I2C lcd(0x27, 16, 2);
 TM1637Display display(CLK, DIO);
 
+BlynkTimer timer;
+
 unsigned long buzzerTimer = 0;
 bool buzzerState = false;
+
+float currentDistance = -1;
+String currentStatus = "Starting";
 
 void buzzer(bool on) {
   int duty = on ? BUZZER_VOL : 0;
@@ -53,6 +67,16 @@ float readDistance() {
   return duration * 0.0343 / 2;
 }
 
+void sendToBlynk() {
+  if (Blynk.connected()) {
+    if (currentDistance >= 0 && currentDistance <= 400) {
+      Blynk.virtualWrite(V0, currentDistance);
+    }
+
+    Blynk.virtualWrite(V1, currentStatus);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
 
@@ -80,20 +104,37 @@ void setup() {
   display.clear();
 
   setLeds(LOW, LOW, LOW);
+
+  lcd.setCursor(0, 0);
+  lcd.print("Connecting WiFi");
+
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Water Monitor");
+
+  timer.setInterval(500L, sendToBlynk);
 }
 
 void loop() {
-  float distance = readDistance();
+  Blynk.run();
+  timer.run();
+
+  currentDistance = readDistance();
 
   lcd.setCursor(0, 0);
   lcd.print("Distance:       ");
   lcd.setCursor(0, 1);
 
-  if (distance < 0 || distance > 400) {
+  if (currentDistance < 0 || currentDistance > 400) {
     setLeds(LOW, LOW, LOW);
     buzzer(false);
+
     buzzerState = false;
     buzzerTimer = millis();
+
+    currentStatus = "Out of range";
 
     lcd.print("Out of range    ");
     display.clear();
@@ -101,15 +142,18 @@ void loop() {
     Serial.println("Out of range");
   }
   else {
-    display.showNumberDec((int)round(distance), false, 4, 0);
+    display.showNumberDec((int)round(currentDistance), false, 4, 0);
 
-    if (distance <= 20) {
+    if (currentDistance <= 20) {
       setLeds(LOW, LOW, HIGH);
+
       buzzer(true);
       buzzerState = true;
       buzzerTimer = millis();
+
+      currentStatus = "Danger";
     }
-    else if (distance <= 40) {
+    else if (currentDistance <= 40) {
       setLeds(LOW, HIGH, LOW);
 
       if (millis() - buzzerTimer >= 100) {
@@ -118,18 +162,25 @@ void loop() {
       }
 
       buzzer(buzzerState);
+
+      currentStatus = "Warning";
     }
     else {
       setLeds(HIGH, LOW, LOW);
+
       buzzer(false);
       buzzerState = false;
       buzzerTimer = millis();
+
+      currentStatus = "Safe";
     }
 
-    lcd.print(distance, 1);
+    lcd.print(currentDistance, 1);
     lcd.print(" cm          ");
 
-    Serial.println(distance);
+    Serial.print("Distance: ");
+    Serial.print(currentDistance);
+    Serial.println(" cm");
   }
 
   delay(50);

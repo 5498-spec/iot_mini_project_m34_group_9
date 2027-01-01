@@ -1,0 +1,564 @@
+
+#define BLYNK_TEMPLATE_ID "TMPL6GVqSlHeU"
+#define BLYNK_TEMPLATE_NAME "iot"
+#define BLYNK_AUTH_TOKEN "gpzJSQbn9prKci1JBL8-ANZC5rIWq6Ex"
+
+#define BLYNK_PRINT Serial
+
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <TM1637Display.h>
+#include <math.h>
+
+// vivo V40 Hotspot
+char ssid[] = "OPPO PING";
+char pass[] = "11112223333";
+
+// Pins
+const int TRIG_PIN = 25;
+const int ECHO_PIN = 26;
+const int GREEN_LED = 32;
+const int YELLOW_LED = 16;
+const int RED_LED = 17;
+const int BUZZER_PIN = 27;
+
+const int CLK = 19;
+const int DIO = 18;
+
+const int BUZZER_FREQ = 2000;
+const int BUZZER_VOL = 30;
+const int BUZZER_CH = 0;
+
+// Sensor settings
+const float AMBIENT_TEMP_C = 28.0f;
+const unsigned long SAMPLE_INTERVAL_MS = 70;
+const unsigned long INVALID_HOLD_MS = 1200;
+const float EMA_ALPHA = 0.25f;
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+TM1637Display display(CLK, DIO);
+
+BlynkTimer timer;
+
+unsigned long buzzerTimer = 0;
+unsigned long lastSampleMs = 0;
+unsigned long lastValidMs = 0;
+unsigned long lastUiMs = 0;
+unsigned long lastWiFiRetryMs = 0;
+
+bool buzzerState = false;
+
+float rawSamples[5];
+int sampleIdx = 0;
+int validCount = 0;
+
+float filteredDistance = -1.0f;
+float currentDistance = -1.0f;
+
+int lastDisplayNum = -999;
+
+String currentStatus = "Starting";
+String lastLcdLine1 = "";
+
+// --------------------------------------------------
+// BUZZER
+// --------------------------------------------------
+
+void buzzer(bool on) {
+  int duty = on ? BUZZER_VOL : 0;
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(BUZZER_PIN, duty);
+#else
+  ledcWrite(BUZZER_CH, duty);
+#endif
+}
+
+// --------------------------------------------------
+// LEDS
+// --------------------------------------------------
+
+void setLeds(int g, int y, int r) {
+  digitalWrite(GREEN_LED, g);
+  digitalWrite(YELLOW_LED, y);
+  digitalWrite(RED_LED, r);
+}
+
+// --------------------------------------------------
+// READ DISTANCE
+// --------------------------------------------------
+
+float readRawDistanceCm() {
+
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(TRIG_PIN, LOW);
+
+  unsigned long duration =
+      pulseIn(ECHO_PIN, HIGH, 26000UL);
+
+  if (duration == 0) return -1.0f;
+
+  float speedCmPerUs =
+      (331.3f + 0.606f * AMBIENT_TEMP_C) * 0.0001f;
+
+  float cm = (duration * speedCmPerUs) * 0.5f;
+
+  if (cm < 2.0f || cm > 400.0f) {
+    return -1.0f;
+  }
+
+  return cm;
+}
+
+// --------------------------------------------------
+// MEDIAN FILTER
+// --------------------------------------------------
+
+float median5(const float arr[5], int count) {
+
+  float copy[5];
+
+  for (int i = 0; i < count; i++) {
+    copy[i] = arr[i];
+  }
+
+  for (int i = 0; i < count - 1; i++) {
+    for (int j = i + 1; j < count; j++) {
+
+      if (copy[j] < copy[i]) {
+        float tmp = copy[i];
+        copy[i] = copy[j];
+        copy[j] = tmp;
+      }
+    }
+  }
+
+  return copy[count / 2];
+}
+
+// --------------------------------------------------
+// FILTER DISTANCE
+// --------------------------------------------------
+
+void updateFilteredDistance(unsigned long now) {
+
+  float raw = readRawDistanceCm();
+
+  if (raw >= 2.0f && raw <= 400.0f) {
+
+    rawSamples[sampleIdx] = raw;
+
+    sampleIdx = (sampleIdx + 1) % 5;
+
+    if (validCount < 5) {
+      validCount++;
+    }
+
+    float med = median5(rawSamples, validCount);
+
+    if (filteredDistance < 0.0f) {
+      filteredDistance = med;
+    } else {
+      filteredDistance =
+          (EMA_ALPHA * med) +
+          ((1.0f - EMA_ALPHA) * filteredDistance);
+    }
+
+    currentDistance = filteredDistance;
+    lastValidMs = now;
+
+  } else if (now - lastValidMs > INVALID_HOLD_MS) {
+
+    currentDistance = -1.0f;
+    filteredDistance = -1.0f;
+
+    validCount = 0;
+    sampleIdx = 0;
+  }
+}
+
+// --------------------------------------------------
+// UPDATE OUTPUTS
+// --------------------------------------------------
+
+void updateOutputs(unsigned long now) {
+
+  bool isOutOfRange =
+      (currentDistance < 0.0f ||
+       currentDistance > 400.0f);
+
+  if (isOutOfRange) {
+
+    setLeds(LOW, LOW, LOW);
+
+    buzzer(false);
+
+    buzzerState = false;
+    buzzerTimer = now;
+
+    currentStatus = "Out of range";
+
+    if (lastDisplayNum != -1) {
+      display.clear();
+      lastDisplayNum = -1;
+    }
+
+  } else {
+
+    int showNum = (int)round(currentDistance);
+
+    if (showNum != lastDisplayNum) {
+      display.showNumberDec(showNum, false, 4, 0);
+      lastDisplayNum = showNum;
+    }
+
+    if (currentDistance <= 20.0f) {
+
+      setLeds(LOW, LOW, HIGH);
+
+      buzzer(true);
+
+      buzzerState = true;
+      buzzerTimer = now;
+
+      currentStatus = "Danger";
+
+    } else if (currentDistance <= 40.0f) {
+
+      setLeds(LOW, HIGH, LOW);
+
+      if (now - buzzerTimer >= 100) {
+        buzzerTimer = now;
+        buzzerState = !buzzerState;
+      }
+
+      buzzer(buzzerState);
+
+      currentStatus = "Warning";
+
+    } else {
+
+      setLeds(HIGH, LOW, LOW);
+
+      buzzer(false);
+
+      buzzerState = false;
+      buzzerTimer = now;
+
+      currentStatus = "Safe";
+    }
+  }
+
+  // LCD
+  if (now - lastUiMs >= 150) {
+
+    lastUiMs = now;
+
+    lcd.setCursor(0, 0);
+    lcd.print("Distance:       ");
+
+    lcd.setCursor(0, 1);
+
+    String line1;
+
+    if (isOutOfRange) {
+
+      line1 = "Out of range    ";
+
+    } else {
+
+      char buf[17];
+
+      dtostrf(currentDistance, 5, 1, buf);
+
+      line1 = String(buf) + " cm          ";
+    }
+
+    if (line1 != lastLcdLine1) {
+      lcd.print(line1.substring(0, 16));
+      lastLcdLine1 = line1;
+    }
+
+    // Serial Monitor
+    if (isOutOfRange) {
+
+      Serial.println("Out of range");
+
+    } else {
+
+      Serial.print("Distance: ");
+      Serial.print(currentDistance, 1);
+      Serial.print(" cm | Status: ");
+      Serial.println(currentStatus);
+    }
+  }
+}
+
+// --------------------------------------------------
+// SEND DATA TO BLYNK
+// V0 = Distance
+// V1 = Status
+// --------------------------------------------------
+
+void sendToBlynk() {
+
+  if (Blynk.connected()) {
+
+    if (currentDistance >= 2.0f &&
+        currentDistance <= 400.0f) {
+
+      Blynk.virtualWrite(V0, currentDistance);
+    }
+
+    Blynk.virtualWrite(V1, currentStatus);
+  }
+}
+
+// --------------------------------------------------
+// BLYNK RECONNECTION
+// --------------------------------------------------
+
+void reconnectBlynk() {
+
+  if (WiFi.status() == WL_CONNECTED &&
+      !Blynk.connected()) {
+
+    Serial.println("Trying Blynk reconnect...");
+
+    if (Blynk.connect(1000)) {
+
+      Serial.println("Blynk Connected!");
+
+    } else {
+
+      Serial.println("Blynk Reconnect Failed!");
+    }
+  }
+}
+
+// --------------------------------------------------
+// WIFI RECONNECTION
+// --------------------------------------------------
+
+void reconnectWiFi() {
+
+  unsigned long now = millis();
+
+  if (WiFi.status() != WL_CONNECTED &&
+      now - lastWiFiRetryMs >= 10000) {
+
+    lastWiFiRetryMs = now;
+
+    Serial.println("WiFi disconnected!");
+    Serial.println("Trying WiFi reconnect...");
+
+    WiFi.disconnect();
+    WiFi.begin(ssid, pass);
+  }
+}
+
+// --------------------------------------------------
+// CONNECTION DIAGNOSTICS
+// --------------------------------------------------
+
+void printConnectionStatus() {
+
+  Serial.println("----------------------");
+
+  Serial.print("WiFi status: ");
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("CONNECTED");
+    Serial.print("IP Address: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("DISCONNECTED");
+  }
+
+  Serial.print("Blynk status: ");
+
+  if (Blynk.connected()) {
+    Serial.println("CONNECTED");
+  } else {
+    Serial.println("DISCONNECTED");
+  }
+
+  Serial.println("----------------------");
+}
+
+// --------------------------------------------------
+// SETUP
+// --------------------------------------------------
+
+void setup() {
+
+  Serial.begin(115200);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  pinMode(GREEN_LED, OUTPUT);
+  pinMode(YELLOW_LED, OUTPUT);
+  pinMode(RED_LED, OUTPUT);
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+
+  ledcAttach(BUZZER_PIN, BUZZER_FREQ, 8);
+
+#else
+
+  ledcSetup(BUZZER_CH, BUZZER_FREQ, 8);
+  ledcAttachPin(BUZZER_PIN, BUZZER_CH);
+
+#endif
+
+  buzzer(false);
+
+  Wire.begin(21, 22);
+
+  lcd.init();
+  lcd.backlight();
+
+  display.setBrightness(7);
+  display.clear();
+
+  setLeds(LOW, LOW, LOW);
+
+  // --------------------------------
+  // CONNECT TO VIVO V40 HOTSPOT
+  // --------------------------------
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Connecting WiFi");
+
+  Serial.println("Connecting to vivo V40...");
+
+  WiFi.begin(ssid, pass);
+
+  unsigned long startAttempt = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - startAttempt < 20000) {
+
+    delay(500);
+
+    Serial.print(".");
+
+    lcd.setCursor(0, 1);
+    lcd.print("Please wait...  ");
+  }
+
+  // --------------------------------
+  // CONNECT TO BLYNK CLOUD
+  // --------------------------------
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("\nWiFi Connected!");
+
+    Serial.print("IP Address: ");
+    Serial.println(WiFi.localIP());
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Connected!");
+
+    lcd.setCursor(0, 1);
+    lcd.print("Connecting Blynk");
+
+    Blynk.config(BLYNK_AUTH_TOKEN);
+
+    if (Blynk.connect(10000)) {
+
+      Serial.println("BLYNK CONNECTED!");
+
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Blynk Connected!");
+
+    } else {
+
+      Serial.println("BLYNK CONNECTION FAILED!");
+
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Blynk Failed!");
+
+      lcd.setCursor(0, 1);
+      lcd.print("Check Internet");
+    }
+
+  } else {
+
+    Serial.println("\nWIFI CONNECTION FAILED!");
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("WiFi Failed!");
+
+    lcd.setCursor(0, 1);
+    lcd.print("Check Hotspot");
+  }
+
+  delay(2000);
+
+  unsigned long now = millis();
+
+  lastValidMs = now;
+  lastSampleMs = now;
+
+  // Start water monitoring
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Water Monitor");
+
+  // Send data every 500 ms
+  timer.setInterval(500L, sendToBlynk);
+
+  // Try Blynk reconnect every 10 seconds
+  timer.setInterval(10000L, reconnectBlynk);
+
+  // Print connection status every 5 seconds
+  timer.setInterval(5000L, printConnectionStatus);
+}
+
+// --------------------------------------------------
+// MAIN LOOP
+// --------------------------------------------------
+
+void loop() {
+
+  // Maintain Blynk connection
+  if (WiFi.status() == WL_CONNECTED) {
+    Blynk.run();
+  }
+
+  timer.run();
+
+  unsigned long now = millis();
+
+  // Reconnect WiFi if disconnected
+  reconnectWiFi();
+
+  // Read sensor
+  if (now - lastSampleMs >= SAMPLE_INTERVAL_MS) {
+
+    lastSampleMs = now;
+
+    updateFilteredDistance(now);
+  }
+
+  // Update outputs
+  updateOutputs(now);
+}
